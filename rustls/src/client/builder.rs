@@ -5,7 +5,7 @@ use pki_types::{CertificateDer, PrivateKeyDer};
 
 use super::client_conn::Resumption;
 use crate::builder::{ConfigBuilder, WantsVerifier};
-use crate::client::{ClientConfig, EchMode, ResolvesClientCert, handy};
+use crate::client::{ClientConfig, ClientHelloProfile, EchMode, ResolvesClientCert, handy};
 use crate::error::Error;
 use crate::key_log::NoKeyLog;
 use crate::sign::{CertifiedKey, SingleCertAndKey};
@@ -223,6 +223,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             ech_mode: self.state.client_ech_mode,
             send_ticket_request: None,
             reality_config: self.state.reality_config,
+            client_hello_profile: Arc::new(ClientHelloProfile::default()),
         }
     }
 }
