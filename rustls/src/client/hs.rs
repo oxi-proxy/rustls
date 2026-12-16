@@ -35,8 +35,7 @@ use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
     HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
-    RawExtension,
-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
+    RawExtension, ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
     TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
@@ -203,7 +202,6 @@ pub(super) struct ClientHelloInput {
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
 }
-
 
 /// Emits the initial ClientHello or a ClientHello in response to
 /// a HelloRetryRequest.

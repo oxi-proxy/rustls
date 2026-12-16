@@ -843,10 +843,16 @@ fn test_reality_offers_x25519mlkem768_before_x25519() {
 fn test_reality_session_id_not_overwritten_by_session_id_generator() {
     use super::reality::RealityConfig;
 
-    #[cfg(feature = "ring")]
-    let provider = crate::crypto::ring::default_provider();
     #[cfg(all(not(feature = "ring"), feature = "aws_lc_rs"))]
-    let provider = crate::crypto::aws_lc_rs::default_provider();
+    use crate::crypto::aws_lc_rs as provider;
+    #[cfg(feature = "ring")]
+    use crate::crypto::ring as provider;
+
+    // The default FIPS groups leave out X25519, which Reality needs.
+    let provider = CryptoProvider {
+        kx_groups: provider::ALL_KX_GROUPS.to_vec(),
+        ..provider::default_provider()
+    };
 
     let server_pk = [1u8; 32];
     let short_id = vec![0x12, 0x34];
@@ -898,8 +904,6 @@ fn test_reality_session_id_not_overwritten_by_session_id_generator() {
 /// A `ClientHello` as it went on the wire.
 #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
 struct WireClientHello {
-    /// Handshake message body, without the four byte header.
-    body: Vec<u8>,
     cipher_suites: Vec<u16>,
     /// Extensions in the order they were written, unknown ones included.
     extensions: Vec<(u16, Vec<u8>)>,
@@ -975,7 +979,6 @@ impl WireClientHello {
         assert_eq!(at, body.len(), "trailing bytes after the extension list");
 
         Self {
-            body,
             cipher_suites,
             extensions,
         }
