@@ -806,10 +806,16 @@ fn roots() -> RootCertStore {
 fn test_reality_session_id_not_overwritten_by_session_id_generator() {
     use super::reality::RealityConfig;
 
-    #[cfg(feature = "ring")]
-    let provider = crate::crypto::ring::default_provider();
     #[cfg(all(not(feature = "ring"), feature = "aws_lc_rs"))]
-    let provider = crate::crypto::aws_lc_rs::default_provider();
+    use crate::crypto::aws_lc_rs as provider;
+    #[cfg(feature = "ring")]
+    use crate::crypto::ring as provider;
+
+    // The default FIPS groups leave out X25519, which Reality needs.
+    let provider = CryptoProvider {
+        kx_groups: provider::ALL_KX_GROUPS.to_vec(),
+        ..provider::default_provider()
+    };
 
     let server_pk = [1u8; 32];
     let short_id = vec![0x12, 0x34];
