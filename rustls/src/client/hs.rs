@@ -29,7 +29,7 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
 use crate::msgs::base::Payload;
 use crate::msgs::codec::Codec;
-use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
+use crate::msgs::enums::{Compression, ExtensionType};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
@@ -77,14 +77,10 @@ where
         })
         .transpose()?;
 
-    // For Reality, use Reality's X25519 key exchange; otherwise use normal TLS
-    let key_share = if reality_state.is_some() {
-        // Reality provides its own key exchange (X25519)
-        let x25519_group = config
-            .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
-            .ok_or(Error::General("X25519 group required for Reality".into()))?;
-        cx.common.kx_state = KxState::Start(x25519_group);
-        None // Will be set later from reality_state
+    let key_share = if let Some(reality) = &reality_state {
+        let (group, key_share) = reality.start_key_exchange(&config)?;
+        cx.common.kx_state = KxState::Start(group);
+        Some(key_share)
     } else if config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol) {
         Some(tls13::initial_key_share(
             &config,
@@ -225,16 +221,6 @@ fn emit_client_hello_for_retry<T>(
 where
     T: Fn(&[u8]) -> [u8; 32],
 {
-    // If Reality is enabled, convert Reality state into ActiveKeyExchange
-    // This ensures the Reality shared secret is used for TLS key schedule
-    let (key_share, reality_key_share_entry) = if let Some(ref reality) = reality_state {
-        let entry = reality.key_share_entry();
-        let kx = reality.clone().into_key_exchange();
-        (Some(kx), Some(entry))
-    } else {
-        (key_share, None)
-    };
-
     let config = &input.config;
     // Defense in depth: the ECH state should be None if ECH is disabled based on config
     // builder semantics.
@@ -324,10 +310,7 @@ where
     };
 
     // Add key_share extension
-    // If Reality is enabled, use Reality's key_share entry; otherwise use normal TLS key_share
-    if let Some(reality_entry) = reality_key_share_entry {
-        exts.key_shares = Some(vec![reality_entry]);
-    } else if let Some(key_share) = &key_share {
+    if let Some(key_share) = &key_share {
         debug_assert!(supported_versions.tls13);
         let mut shares = vec![KeyShareEntry::new(key_share.group(), key_share.pub_key())];
 
@@ -353,6 +336,14 @@ where
         }
 
         exts.key_shares = Some(shares);
+
+        // Key shares have to be in the order of the groups, and Reality servers
+        // want the hybrid share first whatever the provider prefers.
+        if reality_state.is_some() {
+            if let Some(groups) = &mut exts.named_groups {
+                groups.sort_by_key(|group| *group != key_share.group());
+            }
+        }
     }
 
     if let Some(cookie) = retryreq.and_then(|hrr| hrr.cookie.as_ref()) {
