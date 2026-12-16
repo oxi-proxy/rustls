@@ -13,11 +13,16 @@
 //! with what bodies, is not knowledge rustls should hold - that lives in the
 //! caller, expressed through [`RawExtension`].
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
 use crate::crypto::SecureRandom;
-use crate::msgs::handshake::RawExtension;
+use crate::msgs::base::PayloadU16;
+use crate::msgs::enums::{HpkeAead, HpkeKdf};
+use crate::msgs::handshake::{
+    EncryptedClientHello, EncryptedClientHelloOuter, HpkeSymmetricCipherSuite, RawExtension,
+};
 
 /// The sixteen values RFC 8701 reserves for GREASE.
 ///
@@ -40,12 +45,19 @@ pub struct ClientHelloProfile {
     /// Advertise GREASE values (RFC 8701).
     ///
     /// When set, a reserved value is added to the cipher suite list, the
-    /// supported groups list, the key share list and the supported versions
-    /// list, and two more appear as extensions of their own - one first in the
+    /// supported groups list, the key share list, the signature algorithms list
+    /// and the supported versions list, and two more appear as extensions of their own - one first in the
     /// extension list, one last, or before the pre-shared key offer if there is
     /// one. That is what browsers built on BoringSSL do, down to the bodies of
     /// the two: the first empty, the second a single zero byte.
     pub grease: bool,
+
+    /// Send a GREASE `encrypted_client_hello` extension like BoringSSL's.
+    ///
+    /// Unlike [`EchMode::Grease`][crate::client::EchMode::Grease], this needs
+    /// no HPKE provider and does not turn off TLS 1.2. It has no effect if the
+    /// config has an ECH mode.
+    pub grease_ech: bool,
 
     /// Extensions to send besides the ones rustls generates.
     ///
@@ -88,6 +100,7 @@ pub(crate) struct Grease {
     pub(crate) cipher_suite: u16,
     pub(crate) named_group: u16,
     pub(crate) version: u16,
+    pub(crate) signature_scheme: u16,
     pub(crate) first_extension: u16,
     pub(crate) last_extension: u16,
 }
@@ -107,7 +120,7 @@ impl Grease {
     pub(crate) const LAST_EXTENSION_PAYLOAD: [u8; 1] = [0x00];
 
     pub(crate) fn new(random: &'static dyn SecureRandom) -> Result<Self, Error> {
-        let mut seed = [0u8; 5];
+        let mut seed = [0u8; 6];
         random.fill(&mut seed)?;
 
         let pick = |byte: u8| GREASE_VALUES[usize::from(byte & 0x0f)];
@@ -125,10 +138,33 @@ impl Grease {
             cipher_suite: pick(seed[0]),
             named_group: pick(seed[1]),
             version: pick(seed[2]),
+            signature_scheme: pick(seed[5]),
             first_extension,
             last_extension,
         })
     }
+}
+
+/// The GREASE ECH extension that BoringSSL sends: a random key and payload. The
+/// payload is as long as a typical encrypted inner hello.
+pub(crate) fn grease_ech(random: &'static dyn SecureRandom) -> Result<EncryptedClientHello, Error> {
+    let mut seed = [0u8; 2];
+    random.fill(&mut seed)?;
+    let [config_id, size] = seed;
+    let mut enc = [0u8; 32];
+    random.fill(&mut enc)?;
+    let mut payload = vec![0; 32 * (4 + usize::from(size % 4)) + 16];
+    random.fill(&mut payload)?;
+
+    Ok(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
+        cipher_suite: HpkeSymmetricCipherSuite {
+            kdf_id: HpkeKdf::HKDF_SHA256,
+            aead_id: HpkeAead::AES_128_GCM,
+        },
+        config_id,
+        enc: PayloadU16::new(enc.to_vec()),
+        payload: PayloadU16::new(payload),
+    }))
 }
 
 #[cfg(test)]

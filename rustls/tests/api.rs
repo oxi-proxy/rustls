@@ -9465,6 +9465,52 @@ mod client_hello_shaping {
         }
     }
 
+    #[test]
+    fn a_shaped_retry_has_only_the_requested_key_share() {
+        let provider = provider::default_provider();
+        let mut client_config = make_client_config_with_kx_groups(
+            KeyType::Rsa2048,
+            vec![provider::kx_group::SECP384R1, provider::kx_group::X25519],
+            &provider,
+        );
+        client_config.client_hello_profile = Arc::new(ClientHelloProfile {
+            grease: true,
+            grease_ech: true,
+            ..Default::default()
+        });
+        let server_config = make_server_config_with_kx_groups(
+            KeyType::Rsa2048,
+            vec![provider::kx_group::X25519],
+            &provider,
+        );
+
+        let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+        transfer(&mut client, &mut server);
+        server.process_new_packets().unwrap();
+        transfer(&mut server, &mut client);
+        client.process_new_packets().unwrap();
+
+        let mut retry = Vec::new();
+        client.write_tls(&mut retry).unwrap();
+        // key_share, 38 bytes: a list of 36 bytes with one x25519 share.
+        let key_share = [0, 0x33, 0, 38, 0, 36, 0, 0x1d, 0, 32];
+        assert!(
+            retry
+                .windows(key_share.len())
+                .any(|bytes| bytes == key_share)
+        );
+
+        server
+            .read_tls(&mut retry.as_slice())
+            .unwrap();
+        server.process_new_packets().unwrap();
+        do_handshake(&mut client, &mut server);
+        assert_eq!(
+            client.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+    }
+
     /// Advertising suites rustls cannot negotiate is safe as long as the peer
     /// still finds one it can.
     ///

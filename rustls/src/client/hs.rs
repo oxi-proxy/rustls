@@ -15,7 +15,7 @@ use crate::SupportedCipherSuite;
 use crate::bs_debug;
 use crate::check::inappropriate_handshake_message;
 use crate::client::client_conn::ClientConnectionData;
-use crate::client::client_hello_profile::Grease;
+use crate::client::client_hello_profile::{Grease, grease_ech};
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
 use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
@@ -458,7 +458,17 @@ where
             groups.insert(0, NamedGroup::from(grease.named_group));
         }
 
-        if let Some(shares) = exts.key_shares.as_mut() {
+        if let Some(schemes) = exts.signature_schemes.as_mut() {
+            schemes.insert(0, crate::SignatureScheme::from(grease.signature_scheme));
+        }
+
+        // A retry may only have a share for the group the server asked for.
+        let group_requested = retryreq.is_some_and(|retry| retry.key_share.is_some());
+        if let Some(shares) = exts
+            .key_shares
+            .as_mut()
+            .filter(|_| !group_requested)
+        {
             shares.insert(
                 0,
                 KeyShareEntry::new(
@@ -503,6 +513,10 @@ where
                 &chp_payload,
             )),
             _ => None,
+        })
+        .or_else(|| {
+            (profile.grease_ech && supported_versions.tls13)
+                .then(|| grease_ech(config.provider.secure_random))
         });
 
     match (cx.data.ech_status, &mut ech_state) {
