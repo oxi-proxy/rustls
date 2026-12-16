@@ -698,6 +698,13 @@ impl TlsListElement for KeyShareEntry {
 pub(crate) struct SupportedProtocolVersions {
     pub(crate) tls13: bool,
     pub(crate) tls12: bool,
+
+    /// A GREASE value (RFC 8701) to advertise ahead of the real versions.
+    ///
+    /// Only ever set on the client side. A server MUST ignore versions it does
+    /// not know, so this is a probe that the peer does so - which is the whole
+    /// point of GREASE.
+    pub(crate) grease: Option<u16>,
 }
 
 impl SupportedProtocolVersions {
@@ -720,6 +727,9 @@ impl SupportedProtocolVersions {
 impl Codec<'_> for SupportedProtocolVersions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
+        if let Some(grease) = self.grease {
+            ProtocolVersion::from(grease).encode(inner.buf);
+        }
         if self.tls13 {
             ProtocolVersion::TLSv1_3.encode(inner.buf);
         }
@@ -740,7 +750,11 @@ impl Codec<'_> for SupportedProtocolVersions {
             };
         }
 
-        Ok(Self { tls13, tls12 })
+        Ok(Self {
+            tls13,
+            tls12,
+            grease: None,
+        })
     }
 }
 
@@ -868,6 +882,41 @@ impl Codec<'_> for ServerTicketRequestHint {
     }
 }
 
+/// An extension rustls does not model, carried verbatim in a `ClientHello`.
+///
+/// rustls emits the extensions rustls needs. A client that has to resemble
+/// some other implementation on the wire needs extensions rustls has no reason
+/// to support - ALPS, `signed_certificate_timestamp`, GREASE placeholders -
+/// and their bodies are fixed strings, not something worth modelling. Those go
+/// here: type and body are written out as given, and nothing in rustls looks
+/// at them.
+///
+/// See [`ClientHelloProfile`][crate::client::ClientHelloProfile].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawExtension {
+    /// Extension type, as it goes on the wire.
+    pub typ: u16,
+    /// Extension body, without the type and length header.
+    pub payload: Vec<u8>,
+}
+
+impl RawExtension {
+    /// An extension with an empty body, e.g. `signed_certificate_timestamp`.
+    pub fn empty(typ: u16) -> Self {
+        Self {
+            typ,
+            payload: Vec::new(),
+        }
+    }
+
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.typ.encode(bytes);
+        let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
+        body.buf
+            .extend_from_slice(&self.payload);
+    }
+}
+
 extension_struct! {
     /// A representation of extensions present in a `ClientHello` message
     ///
@@ -978,6 +1027,15 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        /// Extensions rustls does not model, ordered like the ones it does.
+        pub(crate) raw_extensions: Vec<RawExtension>,
+
+        /// The types of the two `raw_extensions` to write first and last. Only
+        /// the pre-shared key offer follows the last one.
+        ///
+        /// ECH then has no fixed place, as in BoringSSL.
+        pub(crate) grease_extensions: Option<[ExtensionType; 2]>,
     }
 }
 
@@ -1010,6 +1068,8 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            raw_extensions,
+            grease_extensions,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1038,11 +1098,17 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            raw_extensions,
+            grease_extensions,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
-        let mut exts = self.order_insensitive_extensions_in_random_order();
+        let mut exts = Vec::new();
+        if let Some([first, _]) = self.grease_extensions {
+            exts.push(first);
+        }
+        exts.extend(self.order_insensitive_extensions_in_random_order());
         exts.extend(&self.contiguous_extensions);
 
         if self
@@ -1051,12 +1117,26 @@ impl ClientExtensions<'_> {
         {
             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
         }
-        if self.encrypted_client_hello.is_some() {
+        if self.encrypted_client_hello.is_some() && self.grease_extensions.is_none() {
             exts.push(ExtensionType::EncryptedClientHello);
+        }
+        if let Some([_, last]) = self.grease_extensions {
+            exts.push(last);
         }
         if self.preshared_key_offer.is_some() {
             exts.push(ExtensionType::PreSharedKey);
         }
+        exts
+    }
+
+    /// Every extension type this hello carries, including `raw_extensions`.
+    pub(crate) fn all_sent_extensions(&self) -> Vec<ExtensionType> {
+        let mut exts = self.collect_used();
+        exts.extend(
+            self.raw_extensions
+                .iter()
+                .map(|raw| ExtensionType::from(raw.typ)),
+        );
         exts
     }
 
@@ -1073,17 +1153,23 @@ impl ClientExtensions<'_> {
     ///
     /// - Lastly, any ECH and PSK extensions (in that order).  These
     ///   are required to be last by the standard.
+    ///
+    /// `self.grease_extensions` changes this, see there.
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
-        let mut order = self.collect_used();
+        let mut order = self.all_sent_extensions();
 
         // Remove extensions which have specific order requirements.
-        order.retain(|ext| {
-            !(matches!(
-                ext,
-                ExtensionType::PreSharedKey
-                    | ExtensionType::EncryptedClientHello
-                    | ExtensionType::EncryptedClientHelloOuterExtensions
-            ) || self.contiguous_extensions.contains(ext))
+        order.retain(|ext| match ext {
+            ExtensionType::PreSharedKey | ExtensionType::EncryptedClientHelloOuterExtensions => {
+                false
+            }
+            ExtensionType::EncryptedClientHello => self.grease_extensions.is_some(),
+            _ => {
+                !self.contiguous_extensions.contains(ext)
+                    && !self
+                        .grease_extensions
+                        .is_some_and(|grease| grease.contains(ext))
+            }
         });
 
         order.sort_by_cached_key(|new_ext| {
@@ -1105,7 +1191,14 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
         for item in order {
-            self.encode_one(item, body.buf);
+            match self
+                .raw_extensions
+                .iter()
+                .find(|raw| ExtensionType::from(raw.typ) == item)
+            {
+                Some(raw) => raw.encode(body.buf),
+                None => self.encode_one(item, body.buf),
+            }
         }
     }
 
@@ -1756,8 +1849,10 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |_unk| {
-                Err(InvalidMessage::UnknownCertificateExtension)
+            out.read_one(&mut sub, |unk| match unk {
+                // The answer to a raw extension in the ClientHello.
+                ExtensionType::SCT => Ok(()),
+                _ => Err(InvalidMessage::UnknownCertificateExtension),
             })?;
         }
 

@@ -9421,3 +9421,123 @@ fn ml_dsa() {
     let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
     do_handshake(&mut client, &mut server);
 }
+
+mod client_hello_shaping {
+    use std::sync::Arc;
+
+    use rustls::RawExtension;
+    use rustls::client::ClientHelloProfile;
+
+    use super::*;
+
+    /// A hello shaped to resemble a browser still has to be a hello.
+    ///
+    /// GREASE and extensions the peer has never heard of are each ignorable by a
+    /// correct server - this checks that all of them together, on every version
+    /// and key type, still get through.
+    #[test]
+    fn a_shaped_hello_completes_a_handshake() {
+        let provider = provider::default_provider();
+        for kt in KeyType::all_for_provider(&provider) {
+            for version in rustls::ALL_VERSIONS {
+                let mut client_config =
+                    make_client_config_with_versions(*kt, &[version], &provider);
+                client_config.client_hello_profile = Arc::new(ClientHelloProfile {
+                    grease: true,
+                    // signed_certificate_timestamp and ALPS: rustls models
+                    // neither, browsers send both.
+                    extensions: vec![
+                        RawExtension::empty(0x0012),
+                        RawExtension {
+                            typ: 0x4469,
+                            payload: b"\x00\x03\x02h2".to_vec(),
+                        },
+                    ],
+                    ..Default::default()
+                });
+
+                let (mut client, mut server) =
+                    make_pair_for_configs(client_config, make_server_config(*kt, &provider));
+                do_handshake(&mut client, &mut server);
+
+                assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shaped_retry_has_only_the_requested_key_share() {
+        let provider = provider::default_provider();
+        let mut client_config = make_client_config_with_kx_groups(
+            KeyType::Rsa2048,
+            vec![provider::kx_group::SECP384R1, provider::kx_group::X25519],
+            &provider,
+        );
+        client_config.client_hello_profile = Arc::new(ClientHelloProfile {
+            grease: true,
+            grease_ech: true,
+            ..Default::default()
+        });
+        let server_config = make_server_config_with_kx_groups(
+            KeyType::Rsa2048,
+            vec![provider::kx_group::X25519],
+            &provider,
+        );
+
+        let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+        transfer(&mut client, &mut server);
+        server.process_new_packets().unwrap();
+        transfer(&mut server, &mut client);
+        client.process_new_packets().unwrap();
+
+        let mut retry = Vec::new();
+        client.write_tls(&mut retry).unwrap();
+        // key_share, 38 bytes: a list of 36 bytes with one x25519 share.
+        let key_share = [0, 0x33, 0, 38, 0, 36, 0, 0x1d, 0, 32];
+        assert!(
+            retry
+                .windows(key_share.len())
+                .any(|bytes| bytes == key_share)
+        );
+
+        server
+            .read_tls(&mut retry.as_slice())
+            .unwrap();
+        server.process_new_packets().unwrap();
+        do_handshake(&mut client, &mut server);
+        assert_eq!(
+            client.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+    }
+
+    /// Advertising suites rustls cannot negotiate is safe as long as the peer
+    /// still finds one it can.
+    ///
+    /// The last four here are static RSA key exchange, which rustls does not
+    /// implement. A rustls server will not pick them, which is the point: the
+    /// count and the order are visible to anyone fingerprinting the hello, and
+    /// nothing else changes.
+    #[test]
+    fn a_dictated_cipher_list_completes_a_handshake() {
+        let provider = provider::default_provider();
+        for kt in KeyType::all_for_provider(&provider) {
+            for version in rustls::ALL_VERSIONS {
+                let mut client_config =
+                    make_client_config_with_versions(*kt, &[version], &provider);
+                client_config.client_hello_profile = Arc::new(ClientHelloProfile {
+                    grease: true,
+                    cipher_suites: Some(vec![
+                        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+                        0x009c, 0x009d, 0x002f, 0x0035,
+                    ]),
+                    ..Default::default()
+                });
+
+                let (mut client, mut server) =
+                    make_pair_for_configs(client_config, make_server_config(*kt, &provider));
+                do_handshake(&mut client, &mut server);
+            }
+        }
+    }
+}

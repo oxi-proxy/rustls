@@ -561,7 +561,7 @@ pub use crate::key_log::{KeyLog, NoKeyLog};
 pub use crate::key_log_file::KeyLogFile;
 pub use crate::msgs::enums::NamedGroup;
 pub use crate::msgs::ffdhe_groups;
-pub use crate::msgs::handshake::DistinguishedName;
+pub use crate::msgs::handshake::{DistinguishedName, RawExtension};
 #[cfg(feature = "std")]
 pub use crate::stream::{Stream, StreamOwned};
 pub use crate::suites::{
@@ -582,6 +582,7 @@ pub use crate::webpki::RootCertStore;
 pub mod client {
     pub(super) mod builder;
     mod client_conn;
+    mod client_hello_profile;
     mod common;
     mod ech;
     pub(super) mod handy;
@@ -600,6 +601,7 @@ pub mod client {
     };
     #[cfg(feature = "std")]
     pub use client_conn::{ClientConnection, WriteEarlyData};
+    pub use client_hello_profile::ClientHelloProfile;
     pub use ech::{EchConfig, EchGreaseConfig, EchMode, EchStatus};
     pub use handy::AlwaysResolvesClientRawPublicKeys;
     #[cfg(any(feature = "std", feature = "hashbrown"))]
