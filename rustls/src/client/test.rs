@@ -1170,103 +1170,28 @@ fn grease_extensions_bracket_the_list() {
 
 #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
 #[test]
-fn verbatim_extensions_go_where_they_were_put() {
+fn raw_extensions_are_sent_between_the_grease_ones() {
     use crate::msgs::handshake::RawExtension;
 
-    // signed_certificate_timestamp and ALPS: two extensions rustls has no
-    // reason to model, and two no browser omits.
     let hello = WireClientHello::capture(client_config_with_profile(
         crate::client::ClientHelloProfile {
-            prepend_extensions: vec![RawExtension::empty(0x0012)],
-            append_extensions: vec![RawExtension {
-                typ: 0x4469,
-                payload: b"\x00\x03\x02h2".to_vec(),
-            }],
+            grease: true,
+            extensions: vec![
+                RawExtension::empty(0x0012),
+                RawExtension {
+                    typ: 0x4469,
+                    payload: b"\x00\x03\x02h2".to_vec(),
+                },
+            ],
             ..Default::default()
         },
     ));
 
     let types = hello.extension_types();
-    assert_eq!(types[0], 0x0012, "extensions: {types:04x?}");
-    assert_eq!(*types.last().unwrap(), 0x4469);
-
+    assert!(is_grease(types[0]), "extensions: {types:04x?}");
+    assert!(is_grease(*types.last().unwrap()));
     assert_eq!(hello.extension(0x0012), Some(&[][..]));
     assert_eq!(hello.extension(0x4469), Some(&b"\x00\x03\x02h2"[..]));
-}
-
-#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
-#[test]
-fn padding_brings_the_hello_to_the_target_length() {
-    use crate::client::Padding;
-
-    // A window wide enough that the hello lands inside it whatever rustls
-    // decides to send. The rule itself is unit tested; what matters here is
-    // that the arithmetic agrees with the bytes.
-    let hello = WireClientHello::capture(client_config_with_profile(
-        crate::client::ClientHelloProfile {
-            padding: Some(Padding {
-                only_above: 0,
-                up_to: 1024,
-            }),
-            ..Default::default()
-        },
-    ));
-
-    assert_eq!(hello.body.len(), 1024);
-    assert_eq!(*hello.extension_types().last().unwrap(), 21);
-    assert!(
-        hello
-            .extension(21)
-            .unwrap()
-            .iter()
-            .all(|byte| *byte == 0)
-    );
-}
-
-#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
-#[test]
-fn padding_stays_out_of_a_hello_already_long_enough() {
-    use crate::client::Padding;
-
-    let hello = WireClientHello::capture(client_config_with_profile(
-        crate::client::ClientHelloProfile {
-            padding: Some(Padding {
-                only_above: 0,
-                up_to: 16,
-            }),
-            ..Default::default()
-        },
-    ));
-
-    assert!(hello.body.len() > 16);
-    assert!(hello.extension(21).is_none());
-}
-
-#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
-#[test]
-fn padding_counts_the_grease_and_verbatim_extensions_too() {
-    use crate::client::Padding;
-    use crate::msgs::handshake::RawExtension;
-
-    // Padding is measured last, so everything else has to be in place by then.
-    // Get that order wrong and the hello comes out short by the size of the
-    // other extensions - which is the length signal padding exists to erase.
-    let hello = WireClientHello::capture(client_config_with_profile(
-        crate::client::ClientHelloProfile {
-            grease: true,
-            append_extensions: vec![RawExtension {
-                typ: 0x4469,
-                payload: vec![0xab; 64],
-            }],
-            padding: Some(Padding {
-                only_above: 0,
-                up_to: 1024,
-            }),
-            ..Default::default()
-        },
-    ));
-
-    assert_eq!(hello.body.len(), 1024);
 }
 
 #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]

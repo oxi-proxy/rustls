@@ -471,30 +471,18 @@ where
         supported_versions.grease = Some(grease.version);
         exts.supported_versions = Some(supported_versions);
 
-        exts.prepended_extensions
-            .push(RawExtension::empty(grease.first_extension));
-    }
-
-    exts.prepended_extensions.extend(
-        profile
-            .prepend_extensions
-            .iter()
-            .cloned(),
-    );
-    exts.appended_extensions.extend(
-        profile
-            .append_extensions
-            .iter()
-            .cloned(),
-    );
-
-    if let Some(grease) = input.hello.grease {
-        exts.appended_extensions
-            .push(RawExtension {
+        exts.raw_extensions = vec![
+            RawExtension::empty(grease.first_extension),
+            RawExtension {
                 typ: grease.last_extension,
                 payload: Grease::LAST_EXTENSION_PAYLOAD.to_vec(),
-            });
+            },
+        ];
+        exts.grease_extensions =
+            Some([grease.first_extension, grease.last_extension].map(ExtensionType::from));
     }
+    exts.raw_extensions
+        .extend(profile.extensions.iter().cloned());
 
     let mut chp_payload = ClientHelloPayload {
         client_version: ProtocolVersion::TLSv1_2,
@@ -543,24 +531,6 @@ where
             }
         }
         _ => {}
-    }
-
-    // Pad the hello last of all.
-    //
-    // Later steps only ever fill in bytes that are already counted: the PSK
-    // binder is a placeholder of its final size by now, and Reality writes
-    // into the session id, which is fixed width. So the length measured here
-    // is the length that goes on the wire.
-    if let Some(padding) = profile.padding {
-        let mut measured = Vec::new();
-        chp_payload.encode(&mut measured);
-
-        if let Some(body_len) = padding.body_len(measured.len()) {
-            chp_payload
-                .extensions
-                .appended_extensions
-                .push(RawExtension::padding(body_len));
-        }
     }
 
     // Note what extensions we sent.

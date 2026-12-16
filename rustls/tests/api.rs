@@ -9426,15 +9426,15 @@ mod client_hello_shaping {
     use std::sync::Arc;
 
     use rustls::RawExtension;
-    use rustls::client::{ClientHelloProfile, Padding};
+    use rustls::client::ClientHelloProfile;
 
     use super::*;
 
     /// A hello shaped to resemble a browser still has to be a hello.
     ///
-    /// GREASE, extensions the peer has never heard of and a block of padding
-    /// are each individually ignorable by a correct server - this checks that
-    /// all of them together, on every version and key type, still get through.
+    /// GREASE and extensions the peer has never heard of are each ignorable by a
+    /// correct server - this checks that all of them together, on every version
+    /// and key type, still get through.
     #[test]
     fn a_shaped_hello_completes_a_handshake() {
         let provider = provider::default_provider();
@@ -9446,12 +9446,13 @@ mod client_hello_shaping {
                     grease: true,
                     // signed_certificate_timestamp and ALPS: rustls models
                     // neither, browsers send both.
-                    prepend_extensions: vec![RawExtension::empty(0x0012)],
-                    append_extensions: vec![RawExtension {
-                        typ: 0x4469,
-                        payload: b"\x00\x03\x02h2".to_vec(),
-                    }],
-                    padding: Some(Padding::default()),
+                    extensions: vec![
+                        RawExtension::empty(0x0012),
+                        RawExtension {
+                            typ: 0x4469,
+                            payload: b"\x00\x03\x02h2".to_vec(),
+                        },
+                    ],
                     ..Default::default()
                 });
 

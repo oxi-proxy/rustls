@@ -891,8 +891,7 @@ impl Codec<'_> for ServerTicketRequestHint {
 /// here: type and body are written out as given, and nothing in rustls looks
 /// at them.
 ///
-/// Placement is decided by which list the extension is put in, see
-/// [`ClientHelloProfile`][crate::client::ClientHelloProfile].
+/// See [`ClientHelloProfile`][crate::client::ClientHelloProfile].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawExtension {
     /// Extension type, as it goes on the wire.
@@ -907,14 +906,6 @@ impl RawExtension {
         Self {
             typ,
             payload: Vec::new(),
-        }
-    }
-
-    /// A `padding` extension (RFC 7685) of `len` zero bytes.
-    pub fn padding(len: usize) -> Self {
-        Self {
-            typ: u16::from(ExtensionType::Padding),
-            payload: vec![0u8; len],
         }
     }
 
@@ -1037,12 +1028,14 @@ extension_struct! {
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
 
-        /// Verbatim extensions written before everything rustls generates.
-        pub(crate) prepended_extensions: Vec<RawExtension>,
+        /// Extensions rustls does not model, ordered like the ones it does.
+        pub(crate) raw_extensions: Vec<RawExtension>,
 
-        /// Verbatim extensions written after everything rustls generates,
-        /// but ahead of ECH and PSK - those two are required to be last.
-        pub(crate) appended_extensions: Vec<RawExtension>,
+        /// The types of the two `raw_extensions` to write first and last. Only
+        /// the pre-shared key offer follows the last one.
+        ///
+        /// ECH then has no fixed place, as in BoringSSL.
+        pub(crate) grease_extensions: Option<[ExtensionType; 2]>,
     }
 }
 
@@ -1075,8 +1068,8 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
-            prepended_extensions,
-            appended_extensions,
+            raw_extensions,
+            grease_extensions,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1105,38 +1098,30 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
-            prepended_extensions,
-            appended_extensions,
+            raw_extensions,
+            grease_extensions,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
-        let mut exts = self.body_extensions_in_encoding_order();
-        exts.extend(self.trailing_extensions());
-        exts
-    }
-
-    /// Extensions rustls generates, in the order they are written.
-    ///
-    /// The ones which the standard pins to the end of the list are not here,
-    /// see [`Self::trailing_extensions`].
-    fn body_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
-        let mut exts = self.order_insensitive_extensions_in_random_order();
+        let mut exts = Vec::new();
+        if let Some([first, _]) = self.grease_extensions {
+            exts.push(first);
+        }
+        exts.extend(self.order_insensitive_extensions_in_random_order());
         exts.extend(&self.contiguous_extensions);
-        exts
-    }
 
-    /// Extensions the standard requires to come last, in that order.
-    fn trailing_extensions(&self) -> Vec<ExtensionType> {
-        let mut exts = Vec::with_capacity(3);
         if self
             .encrypted_client_hello_outer
             .is_some()
         {
             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
         }
-        if self.encrypted_client_hello.is_some() {
+        if self.encrypted_client_hello.is_some() && self.grease_extensions.is_none() {
             exts.push(ExtensionType::EncryptedClientHello);
+        }
+        if let Some([_, last]) = self.grease_extensions {
+            exts.push(last);
         }
         if self.preshared_key_offer.is_some() {
             exts.push(ExtensionType::PreSharedKey);
@@ -1144,17 +1129,12 @@ impl ClientExtensions<'_> {
         exts
     }
 
-    /// Every extension type this hello carries, verbatim ones included.
-    ///
-    /// Used to spot extensions a server answers without being asked. Verbatim
-    /// extensions belong in it for the same reason the modelled ones do: the
-    /// client did send them, so an answer to one is not unsolicited.
+    /// Every extension type this hello carries, including `raw_extensions`.
     pub(crate) fn all_sent_extensions(&self) -> Vec<ExtensionType> {
         let mut exts = self.collect_used();
         exts.extend(
-            self.prepended_extensions
+            self.raw_extensions
                 .iter()
-                .chain(self.appended_extensions.iter())
                 .map(|raw| ExtensionType::from(raw.typ)),
         );
         exts
@@ -1173,17 +1153,23 @@ impl ClientExtensions<'_> {
     ///
     /// - Lastly, any ECH and PSK extensions (in that order).  These
     ///   are required to be last by the standard.
+    ///
+    /// `self.grease_extensions` changes this, see there.
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
-        let mut order = self.collect_used();
+        let mut order = self.all_sent_extensions();
 
         // Remove extensions which have specific order requirements.
-        order.retain(|ext| {
-            !(matches!(
-                ext,
-                ExtensionType::PreSharedKey
-                    | ExtensionType::EncryptedClientHello
-                    | ExtensionType::EncryptedClientHelloOuterExtensions
-            ) || self.contiguous_extensions.contains(ext))
+        order.retain(|ext| match ext {
+            ExtensionType::PreSharedKey | ExtensionType::EncryptedClientHelloOuterExtensions => {
+                false
+            }
+            ExtensionType::EncryptedClientHello => self.grease_extensions.is_some(),
+            _ => {
+                !self.contiguous_extensions.contains(ext)
+                    && !self
+                        .grease_extensions
+                        .is_some_and(|grease| grease.contains(ext))
+            }
         });
 
         order.sort_by_cached_key(|new_ext| {
@@ -1197,29 +1183,22 @@ impl ClientExtensions<'_> {
 
 impl<'a> Codec<'a> for ClientExtensions<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
-        let generated = self.body_extensions_in_encoding_order();
-        let trailing = self.trailing_extensions();
+        let order = self.used_extensions_in_encoding_order();
 
-        if generated.is_empty()
-            && trailing.is_empty()
-            && self.prepended_extensions.is_empty()
-            && self.appended_extensions.is_empty()
-        {
+        if order.is_empty() {
             return;
         }
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
-        for raw in &self.prepended_extensions {
-            raw.encode(body.buf);
-        }
-        for item in generated {
-            self.encode_one(item, body.buf);
-        }
-        for raw in &self.appended_extensions {
-            raw.encode(body.buf);
-        }
-        for item in trailing {
-            self.encode_one(item, body.buf);
+        for item in order {
+            match self
+                .raw_extensions
+                .iter()
+                .find(|raw| ExtensionType::from(raw.typ) == item)
+            {
+                Some(raw) => raw.encode(body.buf),
+                None => self.encode_one(item, body.buf),
+            }
         }
     }
 
@@ -1870,8 +1849,10 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |_unk| {
-                Err(InvalidMessage::UnknownCertificateExtension)
+            out.read_one(&mut sub, |unk| match unk {
+                // The answer to a raw extension in the ClientHello.
+                ExtensionType::SCT => Ok(()),
+                _ => Err(InvalidMessage::UnknownCertificateExtension),
             })?;
         }
 

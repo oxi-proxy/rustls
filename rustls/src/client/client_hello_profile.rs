@@ -42,22 +42,16 @@ pub struct ClientHelloProfile {
     /// When set, a reserved value is added to the cipher suite list, the
     /// supported groups list, the key share list and the supported versions
     /// list, and two more appear as extensions of their own - one first in the
-    /// extension list, one just before the trailing extensions. That is what
-    /// browsers built on BoringSSL do, down to the bodies of the two: the
-    /// first empty, the second a single zero byte.
+    /// extension list, one last, or before the pre-shared key offer if there is
+    /// one. That is what browsers built on BoringSSL do, down to the bodies of
+    /// the two: the first empty, the second a single zero byte.
     pub grease: bool,
 
-    /// Extensions written before everything rustls generates.
-    pub prepend_extensions: Vec<RawExtension>,
-
-    /// Extensions written after everything rustls generates.
+    /// Extensions to send besides the ones rustls generates.
     ///
-    /// They still precede the extensions the standard pins to the end of the
-    /// list - encrypted client hello and the pre-shared key offer.
-    pub append_extensions: Vec<RawExtension>,
-
-    /// Pad the hello out with a `padding` extension (RFC 7685).
-    pub padding: Option<Padding>,
+    /// They are shuffled together with those, as browsers do. Their types must
+    /// not be ones that rustls generates itself.
+    pub extensions: Vec<RawExtension>,
 
     /// The cipher suite list to put on the wire, in this order.
     ///
@@ -83,55 +77,6 @@ pub struct ClientHelloProfile {
     /// Nothing else in the hello is derived from this field: the versions and
     /// key shares offered are still rustls own.
     pub cipher_suites: Option<Vec<u16>>,
-}
-
-/// When and how far to pad the `ClientHello`.
-///
-/// Padding exists because some middleboxes mishandle a hello whose length
-/// lands in a particular range; browsers therefore pad out of that range
-/// unconditionally. Its side effect is that hello length stops being a
-/// distinguishing feature, which is why it belongs here.
-#[derive(Clone, Copy, Debug)]
-pub struct Padding {
-    /// Pad only if the hello has reached this length. Shorter helloes are left
-    /// alone: padding a small hello would itself stand out.
-    pub only_above: usize,
-
-    /// Length to pad up to.
-    pub up_to: usize,
-}
-
-impl Default for Padding {
-    /// The rule BoringSSL applies, and so every browser built on it.
-    fn default() -> Self {
-        Self {
-            only_above: 0x100,
-            up_to: 0x200,
-        }
-    }
-}
-
-impl Padding {
-    /// How many zero bytes the padding extension body needs, given the length
-    /// the hello has reached without it.
-    ///
-    /// `None` when no padding extension should be sent at all - which is not
-    /// the same as an empty one, that being a visible difference on the wire.
-    pub(crate) fn body_len(&self, hello_len: usize) -> Option<usize> {
-        if hello_len < self.only_above || hello_len >= self.up_to {
-            return None;
-        }
-
-        // The extension header is four bytes and is itself part of what we are
-        // padding. If those four alone overshoot the target there is nothing
-        // sensible left to add, so send an empty body rather than a negative
-        // one.
-        Some(
-            self.up_to
-                .saturating_sub(hello_len)
-                .saturating_sub(4),
-        )
-    }
 }
 
 /// GREASE values chosen for one connection.
@@ -189,40 +134,6 @@ impl Grease {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn padding_follows_the_boringssl_rule() {
-        let padding = Padding::default();
-
-        // Below the window: left alone.
-        assert_eq!(padding.body_len(0xff), None);
-        // At the bottom edge: padded up to the target, header included.
-        assert_eq!(padding.body_len(0x100), Some(0x200 - 0x100 - 4));
-        // Room for a body.
-        assert_eq!(padding.body_len(0x1f0), Some(0x200 - 0x1f0 - 4));
-        // Too close to the target for the four byte header to fit: an empty
-        // extension goes out anyway, overshooting by those four bytes. That is
-        // what BoringSSL does, and matching it is the point.
-        assert_eq!(padding.body_len(0x1ff), Some(0));
-        // At and above the target: nothing to do.
-        assert_eq!(padding.body_len(0x200), None);
-        assert_eq!(padding.body_len(0x400), None);
-    }
-
-    #[test]
-    fn padding_never_asks_for_a_negative_body() {
-        // Four bytes short of the target there is no room for a body, but the
-        // extension is still sent - an absent extension and an empty one look
-        // different on the wire.
-        let padding = Padding {
-            only_above: 0,
-            up_to: 10,
-        };
-        assert_eq!(padding.body_len(8), Some(0));
-        assert_eq!(padding.body_len(7), Some(0));
-        assert_eq!(padding.body_len(6), Some(0));
-        assert_eq!(padding.body_len(5), Some(1));
-    }
 
     #[test]
     fn grease_values_are_the_reserved_ones() {

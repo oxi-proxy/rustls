@@ -1051,3 +1051,19 @@ fn sample_certificate_status() -> CertificateStatus<'static> {
         ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
     }
 }
+
+#[test]
+fn certificate_entry_may_carry_scts() {
+    // One entry: a one byte certificate, and one extension with an empty body.
+    let entry = |typ: [u8; 2]| {
+        let mut bytes = vec![0, 0, 1, 0xaa, 0, 4];
+        bytes.extend(typ);
+        bytes.extend([0, 0]);
+        CertificateEntry::read_bytes(&bytes).map(|_| ())
+    };
+    assert_eq!(entry([0x00, 0x12]), Ok(()));
+    assert_eq!(
+        entry([0xff, 0x12]),
+        Err(InvalidMessage::UnknownCertificateExtension)
+    );
+}
