@@ -145,9 +145,9 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
     /// # Example
     ///
     /// ```no_run
-    /// use watfaq_rustls::client::RealityConfig;
-    /// # use watfaq_rustls::ClientConfig;
-    /// # let root_store = watfaq_rustls::RootCertStore::empty();
+    /// use rustls::client::RealityConfig;
+    /// # use rustls::ClientConfig;
+    /// # let root_store = rustls::RootCertStore::empty();
     ///
     /// let server_pubkey = [0u8; 32]; // Server's X25519 public key
     /// let short_id = vec![0x12, 0x34, 0x56, 0x78];

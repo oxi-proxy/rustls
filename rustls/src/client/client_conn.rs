@@ -422,10 +422,6 @@ impl ClientConfig {
         danger::DangerousClientConfig { cfg: self }
     }
 
-    pub(super) fn needs_key_share(&self) -> bool {
-        self.supports_version(ProtocolVersion::TLSv1_3, Protocol::Tcp)
-    }
-
     /// We support a given TLS version if it's quoted in the configured
     /// versions *and* at least one ciphersuite for this version is
     /// also configured.
@@ -908,7 +904,6 @@ impl ConnectionCore<ClientConnectionData> {
             // `start_handshake` won't produce plaintext
             sendable_plaintext: None,
         };
-
 
         let state =
             hs::start_handshake::<fn(&[u8]) -> [u8; 32]>(name, extra_exts, config, &mut cx, None)?;

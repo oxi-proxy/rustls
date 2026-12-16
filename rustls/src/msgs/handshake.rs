@@ -117,7 +117,7 @@ impl From<[u8; 32]> for Random {
 }
 
 #[derive(Copy, Clone)]
-pub struct SessionId {
+pub(crate) struct SessionId {
     pub(crate) len: usize,
     pub(crate) data: [u8; 32],
 }
@@ -1385,8 +1385,6 @@ impl ClientHelloPayload {
             })
             .unwrap_or_default()
     }
-
-
 
     pub(crate) fn has_certificate_compression_extension_with_duplicates(&self) -> bool {
         if let Some(algs) = &self.certificate_compression_algorithms {
