@@ -20,7 +20,8 @@
 //! 6. Result (ciphertext + tag = 32 bytes) becomes the session_id
 //!
 //! ## 2. TLS Key Exchange (standard TLS 1.3 ECDHE)
-//! 7. Client's public key (client_public) is sent in the ClientHello key_share extension
+//! 7. Client's public key (client_public) is sent in the ClientHello key_share extension,
+//!    in X25519MLKEM768 if the provider has it, and on its own
 //! 8. Server responds with ServerHello containing its ephemeral public key
 //! 9. Client performs ECDH with server's **ephemeral public key**: tls_shared_secret = ECDH(client_private, server_hello_public_key)
 //! 10. tls_shared_secret is used for the TLS 1.3 key schedule (handshake and application traffic keys)
@@ -32,12 +33,17 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::SupportedCipherSuite;
+use crate::client::ClientConfig;
 use crate::crypto::tls13::Hkdf;
-use crate::crypto::{ActiveKeyExchange, CryptoProvider, SecureRandom, SharedSecret};
-use crate::enums::CipherSuite;
+use crate::crypto::{
+    ActiveKeyExchange, CryptoProvider, SecureRandom, SharedSecret, SupportedKxGroup,
+};
+use crate::enums::{CipherSuite, ProtocolVersion};
 use crate::error::Error;
+#[cfg(feature = "aws_lc_rs")]
+use crate::error::PeerMisbehaved;
 use crate::msgs::enums::NamedGroup;
-use crate::msgs::handshake::{KeyShareEntry, Random};
+use crate::msgs::handshake::Random;
 use crate::sync::Arc;
 
 #[cfg(feature = "std")]
@@ -241,7 +247,6 @@ fn missing_provider() -> Error {
 ///
 /// This struct holds the ephemeral keys and shared secret needed to compute
 /// the Reality session_id.
-#[derive(Clone)]
 pub(crate) struct RealitySessionState {
     config: Arc<RealityConfig>,
     /// Client's ephemeral X25519 private key (32 bytes)
@@ -277,21 +282,30 @@ impl RealitySessionState {
         })
     }
 
-    /// Generate KeyShareEntry for ClientHello key_share extension
+    /// Start the key exchange to offer in the ClientHello.
     ///
-    /// Returns a key_share entry containing the client's ephemeral X25519 public key.
-    pub(crate) fn key_share_entry(&self) -> KeyShareEntry {
-        KeyShareEntry::new(NamedGroup::X25519, self.client_public.to_vec())
-    }
-
-    /// Convert Reality state into an ActiveKeyExchange for TLS handshake
-    ///
-    /// This wraps the Reality X25519 keypair so it can be used in the TLS key schedule.
-    pub(crate) fn into_key_exchange(self) -> Box<dyn ActiveKeyExchange> {
-        Box::new(RealityKeyExchange {
+    /// Servers since XTLS/REALITY 8cdf7bf only accept a ClientHello that offers
+    /// X25519MLKEM768 ahead of X25519, so offer both if the provider has it.
+    pub(crate) fn start_key_exchange(
+        &self,
+        config: &ClientConfig,
+    ) -> Result<(&'static dyn SupportedKxGroup, Box<dyn ActiveKeyExchange>), Error> {
+        let x25519 = RealityKeyExchange {
             client_private: self.client_private,
             client_public: self.client_public,
-        })
+        };
+
+        #[cfg(feature = "aws_lc_rs")]
+        if let Some(group) =
+            config.find_kx_group(NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)
+        {
+            return Ok((group, Box::new(RealityHybridKeyExchange::start(x25519)?)));
+        }
+
+        let group = config
+            .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+            .ok_or(Error::General("X25519 group required for Reality".into()))?;
+        Ok((group, Box::new(x25519)))
     }
 
     /// Compute Reality session_id using the full protocol
@@ -391,9 +405,65 @@ impl ActiveKeyExchange for RealityKeyExchange {
         &self.client_public
     }
 
-    /// Return the named group (always X25519 for Reality)
     fn group(&self) -> NamedGroup {
         NamedGroup::X25519
+    }
+}
+
+/// X25519MLKEM768 whose X25519 half is the key that authenticates the client.
+#[cfg(feature = "aws_lc_rs")]
+struct RealityHybridKeyExchange {
+    x25519: RealityKeyExchange,
+    mlkem: Box<dyn ActiveKeyExchange>,
+    /// ML-KEM-768 encapsulation key || X25519 public key
+    pub_key: Vec<u8>,
+}
+
+#[cfg(feature = "aws_lc_rs")]
+impl RealityHybridKeyExchange {
+    fn start(x25519: RealityKeyExchange) -> Result<Self, Error> {
+        let mlkem = crate::crypto::aws_lc_rs::kx_group::MLKEM768.start()?;
+        let pub_key = [mlkem.pub_key(), x25519.pub_key()].concat();
+        Ok(Self {
+            x25519,
+            mlkem,
+            pub_key,
+        })
+    }
+}
+
+#[cfg(feature = "aws_lc_rs")]
+impl ActiveKeyExchange for RealityHybridKeyExchange {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
+        let (ciphertext, x25519) = peer_pub_key
+            .len()
+            .checked_sub(32)
+            .map(|at| peer_pub_key.split_at(at))
+            .ok_or(Error::from(PeerMisbehaved::InvalidKeyShare))?;
+        let mlkem = self.mlkem.complete(ciphertext)?;
+        let x25519 = Box::new(self.x25519).complete(x25519)?;
+        Ok(SharedSecret::from(
+            [mlkem.secret_bytes(), x25519.secret_bytes()].concat(),
+        ))
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((self.x25519.group(), self.x25519.pub_key()))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        Box::new(self.x25519).complete(peer_pub_key)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
     }
 }
 
@@ -754,6 +824,43 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    #[cfg(feature = "aws_lc_rs")]
+    #[test]
+    fn hybrid_key_exchange_agrees_with_the_provider() {
+        use crate::crypto::aws_lc_rs::{default_provider, kx_group};
+
+        let provider = default_provider();
+        let start = || {
+            let (client_private, client_public) =
+                x25519_generate_keypair(provider.secure_random).unwrap();
+            let x25519 = RealityKeyExchange {
+                client_private,
+                client_public,
+            };
+            Box::new(RealityHybridKeyExchange::start(x25519).unwrap())
+        };
+
+        let ours = start();
+        let server = kx_group::X25519MLKEM768
+            .start_and_complete(ours.pub_key())
+            .unwrap();
+        let secret = ours.complete(&server.pub_key).unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+
+        let ours = start();
+        let (_, x25519) = ours.hybrid_component().unwrap();
+        let server = kx_group::X25519
+            .start_and_complete(x25519)
+            .unwrap();
+        let secret = ours
+            .complete_hybrid_component(&server.pub_key)
+            .unwrap();
+        assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
+
+        assert!(start().complete(&[0; 31]).is_err());
+        assert!(start().complete(&[0; 40]).is_err());
+    }
+
     #[test]
     fn test_reality_config_creation() {
         let server_pk = [1u8; 32];
@@ -921,33 +1028,6 @@ mod tests {
         assert_eq!(state.client_private.len(), 32);
         assert_eq!(state.client_public.len(), 32);
         assert_eq!(state.auth_shared_secret.len(), 32);
-    }
-
-    #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
-    #[test]
-    fn test_key_share_entry_generation() {
-        use crate::crypto::CryptoProvider;
-        use crate::msgs::enums::NamedGroup;
-
-        // Install default provider
-        #[cfg(feature = "ring")]
-        let _ = crate::crypto::ring::default_provider().install_default();
-        #[cfg(all(not(feature = "ring"), feature = "aws_lc_rs"))]
-        let _ = crate::crypto::aws_lc_rs::default_provider().install_default();
-
-        let server_pk = [1u8; 32];
-        let short_id = vec![0x12, 0x34];
-        let config = Arc::new(RealityConfig::new(server_pk, short_id).unwrap());
-
-        let provider = CryptoProvider::get_default().expect("No default crypto provider installed");
-
-        let state = RealitySessionState::new(config, provider).unwrap();
-        let key_share = state.key_share_entry();
-
-        // Verify key_share uses X25519
-        assert_eq!(key_share.group, NamedGroup::X25519);
-        // Verify key_share payload is 32 bytes (X25519 public key)
-        assert_eq!(key_share.payload.0.len(), 32);
     }
 
     #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]

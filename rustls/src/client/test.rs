@@ -799,6 +799,43 @@ fn roots() -> RootCertStore {
     r
 }
 
+#[cfg(all(feature = "std", feature = "aws_lc_rs"))]
+#[test]
+fn test_reality_offers_x25519mlkem768_before_x25519() {
+    use super::reality::RealityConfig;
+    use crate::crypto::aws_lc_rs::kx_group;
+
+    // The hybrid group comes last when the provider does not prefer it.
+    for kx_groups in [
+        vec![kx_group::X25519, kx_group::X25519MLKEM768],
+        vec![kx_group::X25519MLKEM768, kx_group::X25519],
+    ] {
+        let provider = CryptoProvider {
+            kx_groups,
+            ..crate::crypto::aws_lc_rs::default_provider()
+        };
+        let config = ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&crate::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_reality(RealityConfig::new([9; 32], vec![1]).unwrap())
+            .with_no_client_auth();
+        let hello = client_hello_sent_for_config(config).unwrap();
+
+        let groups = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
+        assert_eq!(hello.named_groups.as_deref(), Some(&groups[..]));
+        let shares = hello.key_shares.as_ref().unwrap();
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0].group, groups[0]);
+        assert_eq!(shares[0].payload.0.len(), 1184 + 32);
+        assert_eq!(shares[1].group, groups[1]);
+        // The server derives the authentication key from either.
+        assert_eq!(shares[0].payload.0[1184..], shares[1].payload.0[..]);
+    }
+}
+
+/// Tests that when Reality is configured, the session_id_generator does not
+/// overwrite Reality's cryptographically-computed session_id.
 /// Tests that when Reality is configured, the session_id_generator does not
 /// overwrite Reality's cryptographically-computed session_id.
 #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
