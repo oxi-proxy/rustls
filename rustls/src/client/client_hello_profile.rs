@@ -16,13 +16,13 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::Error;
 use crate::crypto::SecureRandom;
 use crate::msgs::base::PayloadU16;
 use crate::msgs::enums::{HpkeAead, HpkeKdf};
 use crate::msgs::handshake::{
     EncryptedClientHello, EncryptedClientHelloOuter, HpkeSymmetricCipherSuite, RawExtension,
 };
+use crate::{Error, SignatureScheme};
 
 /// The sixteen values RFC 8701 reserves for GREASE.
 ///
@@ -92,6 +92,13 @@ pub struct ClientHelloProfile {
     /// Nothing else in the hello is derived from this field: the versions and
     /// key shares offered are still rustls own.
     pub cipher_suites: Option<Vec<u16>>,
+
+    /// The signature algorithms to put on the wire, in this order.
+    ///
+    /// By default these are the ones the certificate verifier supports. For
+    /// Reality that includes Ed25519, which browsers do not offer. Its servers
+    /// use it without being offered it.
+    pub signature_schemes: Option<Vec<SignatureScheme>>,
 }
 
 /// GREASE values chosen for one connection.

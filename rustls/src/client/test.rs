@@ -1287,3 +1287,45 @@ fn grease_ech_is_sized_like_boringssls() {
 
     assert_eq!(hello.versions(), vec![0x0304, 0x0303]);
 }
+
+/// Reality servers sign with Ed25519, but browsers do not offer it.
+#[cfg(all(feature = "std", any(feature = "ring", feature = "aws_lc_rs")))]
+#[test]
+fn profile_signature_schemes_replace_those_of_the_verifier() {
+    let offered = |profile| {
+        #[cfg(feature = "ring")]
+        let provider = crate::crypto::ring::default_provider();
+        #[cfg(all(not(feature = "ring"), feature = "aws_lc_rs"))]
+        let provider = crate::crypto::aws_lc_rs::default_provider();
+
+        let reality = crate::client::RealityConfig::new([9; 32], vec![1]).unwrap();
+        let mut config = ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_reality(reality)
+            .with_no_client_auth();
+        config.client_hello_profile = Arc::new(profile);
+        WireClientHello::capture(config)
+            .extension(13)
+            .expect("no signature_algorithms")
+            .to_vec()
+    };
+
+    let default = offered(crate::client::ClientHelloProfile::default());
+    assert!(
+        default[2..]
+            .chunks_exact(2)
+            .any(|scheme| scheme == [0x08, 0x07])
+    );
+
+    let schemes = vec![
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::ECDSA_NISTP256_SHA256,
+    ];
+    let custom = offered(crate::client::ClientHelloProfile {
+        signature_schemes: Some(schemes),
+        ..Default::default()
+    });
+    assert_eq!(custom, [0, 4, 0x08, 0x04, 0x04, 0x03]);
+}
