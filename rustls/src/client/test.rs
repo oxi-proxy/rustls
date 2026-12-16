@@ -826,11 +826,8 @@ fn test_reality_session_id_not_overwritten_by_session_id_generator() {
     let ch_reality_only = client_hello_sent_for_config(config.clone()).unwrap();
 
     // Get ClientHello with Reality + a session_id_generator that would produce all-0xFF
-    let ch_reality_with_generator = client_hello_sent_with_session_id_generator(
-        config,
-        |_| [0xFF; 32],
-    )
-    .unwrap();
+    let ch_reality_with_generator =
+        client_hello_sent_with_session_id_generator(config, |_| [0xFF; 32]).unwrap();
 
     // Reality session_id should NOT be all zeros (it's encrypted data)
     assert_ne!(ch_reality_only.session_id.data, [0u8; 32]);
@@ -838,11 +835,18 @@ fn test_reality_session_id_not_overwritten_by_session_id_generator() {
     // With both Reality and session_id_generator, the session_id should come from
     // Reality (not the generator's all-0xFF value)
     assert_ne!(
-        ch_reality_with_generator.session_id.data,
+        ch_reality_with_generator
+            .session_id
+            .data,
         [0xFF; 32],
         "session_id_generator should not overwrite Reality's session_id"
     );
 
     // The session_id should still be non-zero (Reality-computed)
-    assert_ne!(ch_reality_with_generator.session_id.data, [0u8; 32]);
+    assert_ne!(
+        ch_reality_with_generator
+            .session_id
+            .data,
+        [0u8; 32]
+    );
 }

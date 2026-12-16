@@ -47,7 +47,6 @@ pub(super) type NextState<'a> = Box<dyn State<ClientConnectionData> + 'a>;
 pub(super) type NextStateOrError<'a> = Result<NextState<'a>, Error>;
 pub(super) type ClientContext<'a> = crate::common_state::Context<'a, ClientConnectionData>;
 
-
 pub(super) fn start_handshake<T>(
     server_name: ServerName<'static>,
     extra_exts: ClientExtensionsInput<'static>,
@@ -141,9 +140,7 @@ where
     );
 
     let ech_state = match config.ech_mode.as_ref() {
-        Some(EchMode::Enable(ech_config)) => {
-            Some(ech_config.state(server_name.clone(), &config)?)
-        }
+        Some(EchMode::Enable(ech_config)) => Some(ech_config.state(server_name.clone(), &config)?),
         _ => None,
     };
 
@@ -169,7 +166,6 @@ where
         reality_state,
     )
 }
-
 
 struct ExpectServerHello {
     input: ClientHelloInput,
@@ -203,7 +199,6 @@ pub(super) struct ClientHelloInput {
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
 }
-
 
 /// Emits the initial ClientHello or a ClientHello in response to
 /// a HelloRetryRequest.

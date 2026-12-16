@@ -11,7 +11,7 @@
 //! ## 1. Reality Authentication (session_id encryption)
 //! 1. Client generates ephemeral X25519 keypair (client_private, client_public)
 //! 2. Client performs ECDH with server's **static public key**: auth_shared_secret = ECDH(client_private, server_static_public_key)
-//! 3. Client derives auth_key using HKDF-SHA256(auth_shared_secret, hello_random[:20], "REALITY") → 32 bytes
+//! 3. Client derives auth_key using HKDF-SHA256(auth_shared_secret, hello_random[..20], "REALITY") → 32 bytes
 //! 4. Client constructs 16-byte plaintext: [version(3) | reserved(1) | timestamp(4) | short_id(8)]
 //! 5. Client encrypts plaintext using AES-256-GCM with:
 //!    - key: auth_key
@@ -29,16 +29,16 @@
 //! server public keys, resulting in two different shared secrets for different purposes.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::SupportedCipherSuite;
 use crate::crypto::tls13::Hkdf;
 use crate::crypto::{ActiveKeyExchange, CryptoProvider, SecureRandom, SharedSecret};
 use crate::enums::CipherSuite;
 use crate::error::Error;
 use crate::msgs::enums::NamedGroup;
 use crate::msgs::handshake::{KeyShareEntry, Random};
-use crate::SupportedCipherSuite;
+use crate::sync::Arc;
 
 #[cfg(feature = "std")]
 use std::sync::Mutex;
@@ -51,7 +51,7 @@ use std::sync::Mutex;
 /// # Example
 ///
 /// ```no_run
-/// use watfaq_rustls::client::RealityConfig;
+/// use rustls::client::RealityConfig;
 ///
 /// let server_pubkey = [0u8; 32]; // Server's X25519 public key
 /// let short_id = vec![0x12, 0x34, 0x56, 0x78];
@@ -94,7 +94,7 @@ impl RealityConfig {
     /// # Example
     ///
     /// ```no_run
-    /// use watfaq_rustls::client::RealityConfig;
+    /// use rustls::client::RealityConfig;
     ///
     /// let server_pk = [0u8; 32];
     /// let short_id = vec![0x12, 0x34, 0x56, 0x78];
@@ -213,13 +213,28 @@ fn x25519_ecdh(private_key: &[u8; 32], peer_public_key: &[u8; 32]) -> Result<[u8
         agreement::UnparsedPublicKey::new(&agreement::X25519, peer_public_key.as_ref());
 
     let mut shared_secret = [0u8; 32];
-    agreement::agree(&private_key, &peer_public, (), |key_material| {
+    agreement::agree(&private_key, peer_public, (), |key_material| {
         shared_secret.copy_from_slice(key_material);
         Ok(())
     })
     .map_err(|_| Error::General("X25519 ECDH failed".into()))?;
 
     Ok(shared_secret)
+}
+
+#[cfg(not(any(feature = "ring", feature = "aws_lc_rs")))]
+fn x25519_generate_keypair(_: &dyn SecureRandom) -> Result<([u8; 32], [u8; 32]), Error> {
+    Err(missing_provider())
+}
+
+#[cfg(not(any(feature = "ring", feature = "aws_lc_rs")))]
+fn x25519_ecdh(_: &[u8; 32], _: &[u8; 32]) -> Result<[u8; 32], Error> {
+    Err(missing_provider())
+}
+
+#[cfg(not(any(feature = "ring", feature = "aws_lc_rs")))]
+fn missing_provider() -> Error {
+    Error::General("Reality requires either 'ring' or 'aws_lc_rs' feature".into())
 }
 
 /// Internal state for Reality protocol during TLS handshake
@@ -335,7 +350,7 @@ impl RealitySessionState {
 
         // Store auth_key in the slot so RealityServerCertVerifier can use it
         #[cfg(feature = "std")]
-        if let Some(mut slot) = self.config.auth_key_slot.lock().ok() {
+        if let Ok(mut slot) = self.config.auth_key_slot.lock() {
             *slot = Some(auth_key);
         }
 
@@ -408,9 +423,8 @@ fn aes_256_gcm_encrypt(
 
     #[cfg(not(any(feature = "ring", feature = "aws_lc_rs")))]
     {
-        Err(Error::General(
-            "Reality requires either 'ring' or 'aws_lc_rs' feature".into(),
-        ))
+        let _ = (key, nonce, aad, plaintext);
+        Err(missing_provider())
     }
 }
 
@@ -484,7 +498,7 @@ pub(crate) fn get_hkdf_sha256_from_config(
     cipher_suites
         .iter()
         .find_map(|suite| {
-            if let SupportedCipherSuite::Tls13(tls13) = suite {
+            if let Some(tls13) = suite.tls13() {
                 if tls13.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256 {
                     return Some(tls13.hkdf_provider);
                 }
@@ -503,6 +517,7 @@ pub(crate) fn get_hkdf_sha256_from_config(
 /// REALITY server certs embed an Ed25519 public key. We locate it by searching
 /// for the Ed25519 OID (1.3.101.112 = `06 03 2b 65 70`) followed by a BIT
 /// STRING header (`03 21 00`) and then 32 bytes of public key material.
+#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
 fn extract_ed25519_pubkey_from_reality_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
     // Ed25519 OID bytes: 06 03 2b 65 70
     const OID: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
@@ -535,6 +550,7 @@ fn extract_ed25519_pubkey_from_reality_cert(cert_der: &[u8]) -> Option<[u8; 32]>
 }
 
 /// Constant-time byte slice comparison.
+#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -650,7 +666,10 @@ impl RealityServerCertVerifier {
         auth_key_slot: Arc<Mutex<Option<[u8; 32]>>>,
         inner: Arc<dyn crate::verify::ServerCertVerifier>,
     ) -> Arc<Self> {
-        Arc::new(Self { auth_key_slot, inner })
+        Arc::new(Self {
+            auth_key_slot,
+            inner,
+        })
     }
 }
 
@@ -688,7 +707,8 @@ impl crate::verify::ServerCertVerifier for RealityServerCertVerifier {
         cert: &pki_types::CertificateDer<'_>,
         dss: &crate::verify::DigitallySignedStruct,
     ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        self.inner
+            .verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -698,14 +718,17 @@ impl crate::verify::ServerCertVerifier for RealityServerCertVerifier {
         dss: &crate::verify::DigitallySignedStruct,
     ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
         // Try the inner verifier first (handles normal TLS destinations)
-        if let Ok(valid) = self.inner.verify_tls13_signature(message, cert, dss) {
+        if let Ok(valid) = self
+            .inner
+            .verify_tls13_signature(message, cert, dss)
+        {
             return Ok(valid);
         }
 
         // Inner verifier failed; try direct Ed25519 verification for REALITY certs
+        #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
         if dss.scheme == crate::enums::SignatureScheme::ED25519 {
             if let Some(pubkey) = extract_ed25519_pubkey_from_reality_cert(cert.as_ref()) {
-                #[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
                 if ed25519_verify(&pubkey, message, dss.signature()) {
                     return Ok(crate::verify::HandshakeSignatureValid::assertion());
                 }
@@ -857,7 +880,7 @@ mod tests {
         let mut plaintext = [0u8; 16];
         plaintext[0..3].copy_from_slice(&config.client_version);
         plaintext[3] = 0; // reserved
-                          // Skip timestamp for this test
+        // Skip timestamp for this test
         plaintext[8..12].copy_from_slice(&config.short_id);
         // Rest should be zeros (padding)
 
