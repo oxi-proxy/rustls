@@ -252,8 +252,14 @@ where
         supported_versions: Some(supported_versions),
         signature_schemes: Some(
             config
-                .verifier
-                .supported_verify_schemes(),
+                .client_hello_profile
+                .signature_schemes
+                .clone()
+                .unwrap_or_else(|| {
+                    config
+                        .verifier
+                        .supported_verify_schemes()
+                }),
         ),
         extended_master_secret_request: Some(()),
         certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
