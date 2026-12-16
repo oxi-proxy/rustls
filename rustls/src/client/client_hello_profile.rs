@@ -34,6 +34,9 @@ pub(crate) const GREASE_VALUES: [u16; 16] = [
     0xcaca, 0xdada, 0xeaea, 0xfafa,
 ];
 
+/// The ALPS extension, which needs an answer if the server accepts it.
+pub(crate) const APPLICATION_SETTINGS: u16 = 0x44cd;
+
 /// How the `ClientHello` should look on the wire.
 ///
 /// The default sends what rustls has always sent. Every field below moves the
